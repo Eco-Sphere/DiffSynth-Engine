@@ -173,8 +173,27 @@ class BasePipeline:
 
             elif path.endswith(".gguf"):
                 state_dict.update(**load_gguf_checkpoint(path, device=device, dtype=dtype))
+            elif path.endswith(".pth") or path.endswith(".pt"):
+                try:
+                    loaded = torch.load(path, map_location=device, weights_only=True)
+                except Exception:
+                    loaded = torch.load(path, map_location=device, weights_only=False)
+                if isinstance(loaded, dict) and "state_dict" in loaded and isinstance(loaded["state_dict"], dict):
+                    state_dict_ = loaded["state_dict"]
+                else:
+                    state_dict_ = loaded
+                if not isinstance(state_dict_, dict):
+                    raise ValueError(f"{path} did not contain a state dict mapping")
+                if convert_dtype:
+                    for key, value in state_dict_.items():
+                        if isinstance(value, torch.Tensor):
+                            state_dict[key] = value.to(dtype)
+                else:
+                    for key, value in state_dict_.items():
+                        if isinstance(value, torch.Tensor):
+                            state_dict[key] = value
             else:
-                raise ValueError(f"{path} is not a .safetensors or .gguf file")
+                raise ValueError(f"{path} is not a .safetensors, .gguf, .pth, or .pt file")
         return state_dict
 
     @staticmethod

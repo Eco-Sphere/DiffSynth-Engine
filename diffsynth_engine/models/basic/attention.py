@@ -22,6 +22,25 @@ FA3_MAX_HEADDIM = 256
 
 logger = logging.get_logger(__name__)
 
+_NPU_SP_GATHER_SDPA_LOGGED = False
+
+
+def _yunchang_attn_type_torch_sdpa():
+    """yunchang 0.6+ uses AttnType.TORCH; older builds used TORCH_EFFICIENT."""
+    from yunchang.kernels import AttnType
+
+    if hasattr(AttnType, "TORCH_EFFICIENT"):
+        return AttnType.TORCH_EFFICIENT
+    if hasattr(AttnType, "TORCH"):
+        return AttnType.TORCH
+    raise RuntimeError("yunchang AttnType has neither TORCH_EFFICIENT nor TORCH")
+
+
+def _yunchang_attn_type_optional(name: str):
+    from yunchang.kernels import AttnType
+
+    return getattr(AttnType, name, None)
+
 if FLASH_ATTN_4_AVAILABLE:
     from flash_attn.cute.interface import flash_attn_func as flash_attn4
 if FLASH_ATTN_3_AVAILABLE:
@@ -52,6 +71,43 @@ if SDPA_AVAILABLE:
         v = v.transpose(1, 2)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale)
         return out.transpose(1, 2)
+
+    def npu_sequence_parallel_gather_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale=None):
+        """
+        On Ascend NPU, yunchang's ring/AttnType.TORCH path calls
+        _scaled_dot_product_efficient_attention, which is not valid on NPU (often ends up on CPU).
+        Use all_gather + torch SDPA, then slice the local sequence chunk.
+
+        Prefer yunchang's ULYSSES_PG (from set_seq_parallel_pg): a second dist.new_group on the same
+        ranks breaks HCCL on many Ascend stacks (hcclCommInitRootInfoConfig / rank topo mismatch).
+        """
+        global _NPU_SP_GATHER_SDPA_LOGGED
+        import torch.distributed as dist
+
+        from diffsynth_engine.utils.process_group import get_sp_world_size, resolve_sp_group_for_sequence_parallel_collective
+
+        sp_ws = get_sp_world_size()
+        sp_g = resolve_sp_group_for_sequence_parallel_collective(q)
+        if sp_ws <= 1 or sp_g is None:
+            return sdpa_attn(q, k, v, attn_mask=None, scale=scale)
+
+        def gather_seq(t: torch.Tensor) -> torch.Tensor:
+            parts = [torch.empty_like(t) for _ in range(sp_ws)]
+            dist.all_gather(parts, t.contiguous(), group=sp_g)
+            return torch.cat(parts, dim=1)
+
+        q_full = gather_seq(q)
+        k_full = gather_seq(k)
+        v_full = gather_seq(v)
+        out_full = sdpa_attn(q_full, k_full, v_full, attn_mask=None, scale=scale)
+        rank_in_pg = dist.get_rank(sp_g)
+        out = out_full.chunk(sp_ws, dim=1)[rank_in_pg].contiguous()
+        if not _NPU_SP_GATHER_SDPA_LOGGED:
+            logger.info(
+                "NPU sequence-parallel: all_gather + torch SDPA (yunchang ring / efficient_attention not used on Ascend)."
+            )
+            _NPU_SP_GATHER_SDPA_LOGGED = True
+        return out
 
 
 if SAGE_ATTN_AVAILABLE:
@@ -356,6 +412,11 @@ def long_context_attention(
         "vsa",
     ]
     assert attn_mask is None, "long context attention does not support attention mask"
+    # Ascend NPU: yunchang ring + AttnType.TORCH uses aten::_scaled_dot_product_efficient_attention,
+    # which is not supported on NPU (often dispatches to CPU and fails). Use gather + SDPA instead.
+    _lc_yunchang_only = ("fa2", "fa3", "fa3_fp8", "aiter", "aiter_fp8", "sage", "sparge", "vsa")
+    if SDPA_AVAILABLE and q.device.type == "npu" and attn_impl not in _lc_yunchang_only:
+        return npu_sequence_parallel_gather_sdpa(q, k, v, scale)
     flash_attn3_compatible = q.shape[-1] <= FA3_MAX_HEADDIM
     if attn_impl is None or attn_impl == "auto":
         if FLASH_ATTN_3_AVAILABLE:
@@ -365,15 +426,18 @@ def long_context_attention(
                 logger.warning(
                     f"head_dim={q.shape[-1]}, but flash_attn_3 only supports head dimension at most {FA3_MAX_HEADDIM}, will use fallback attention implementation"
                 )
-        if AITER_AVAILABLE:
+        aiter_ty = _yunchang_attn_type_optional("AITER")
+        if AITER_AVAILABLE and aiter_ty is not None:
             if flash_attn3_compatible:
-                return LongContextAttention(attn_type=AttnType.AITER)(q, k, v, softmax_scale=scale)
+                return LongContextAttention(attn_type=aiter_ty)(q, k, v, softmax_scale=scale)
             else:
                 logger.warning(
                     f"head_dim={q.shape[-1]}, but aiter_flash_attn only supports head dimension at most {FA3_MAX_HEADDIM}, will use fallback attention implementation"
                 )
+        elif AITER_AVAILABLE and aiter_ty is None:
+            logger.warning("yunchang AttnType has no AITER; skipping Aiter long-context path")
         if SDPA_AVAILABLE:
-            return LongContextAttention(attn_type=AttnType.TORCH_EFFICIENT)(q, k, v, softmax_scale=scale)
+            return LongContextAttention(attn_type=_yunchang_attn_type_torch_sdpa())(q, k, v, softmax_scale=scale)
         if FLASH_ATTN_2_AVAILABLE:
             return LongContextAttention(attn_type=AttnType.FA)(q, k, v, softmax_scale=scale)
         raise ValueError("No available long context attention implementation")
@@ -393,33 +457,48 @@ def long_context_attention(
             out = LongContextAttention(attn_type=AttnType.FA3)(q, k, v, softmax_scale=scale)
             return out.to(dtype=origin_dtype)
         if attn_impl == "aiter" or attn_impl == "aiter_fp8":
+            aiter_ty = _yunchang_attn_type_optional("AITER")
+            if aiter_ty is None:
+                raise RuntimeError(
+                    "attn_impl aiter/aiter_fp8 requires yunchang AttnType.AITER, which is missing in this yunchang version"
+                )
             if not flash_attn3_compatible:
                 raise RuntimeError(
                     f"head_dim={q.shape[-1]}, but aiter_flash_attn only supports head dimension at most {FA3_MAX_HEADDIM}"
                 )
             if attn_impl == "aiter":
-                return LongContextAttention(attn_type=AttnType.AITER)(q, k, v, softmax_scale=scale)
+                return LongContextAttention(attn_type=aiter_ty)(q, k, v, softmax_scale=scale)
 
             origin_dtype = q.dtype
             q = q.to(dtype=DTYPE_FP8)
             k = k.to(dtype=DTYPE_FP8)
             v = v.to(dtype=DTYPE_FP8)
-            out = LongContextAttention(attn_type=AttnType.AITER)(q, k, v, softmax_scale=scale)
+            out = LongContextAttention(attn_type=aiter_ty)(q, k, v, softmax_scale=scale)
             return out.to(dtype=origin_dtype)
         if attn_impl == "fa2":
             return LongContextAttention(attn_type=AttnType.FA)(q, k, v, softmax_scale=scale)
         if attn_impl == "sdpa":
-            return LongContextAttention(attn_type=AttnType.TORCH_EFFICIENT)(q, k, v, softmax_scale=scale)
+            return LongContextAttention(attn_type=_yunchang_attn_type_torch_sdpa())(q, k, v, softmax_scale=scale)
         if attn_impl == "sage":
-            return LongContextAttention(attn_type=AttnType.SAGE_AUTO)(q, k, v, softmax_scale=scale)
+            sage_ty = _yunchang_attn_type_optional("SAGE_AUTO")
+            if sage_ty is None:
+                raise RuntimeError(
+                    "attn_impl sage requires yunchang AttnType.SAGE_AUTO, which is missing in this yunchang version"
+                )
+            return LongContextAttention(attn_type=sage_ty)(q, k, v, softmax_scale=scale)
         if attn_impl == "sparge":
+            sparse_ty = _yunchang_attn_type_optional("SPARSE_SAGE")
+            if sparse_ty is None:
+                raise RuntimeError(
+                    "attn_impl sparge requires yunchang AttnType.SPARSE_SAGE, which is missing in this yunchang version"
+                )
             attn_processor = SparseAttentionMeansim()
             # default args from spas_sage2_attn_meansim_cuda
             attn_processor.smooth_k = torch.tensor(kwargs.get("smooth_k", True))
             attn_processor.simthreshd1 = torch.tensor(kwargs.get("simthreshd1", 0.6))
             attn_processor.cdfthreshd = torch.tensor(kwargs.get("cdfthreshd", 0.98))
             attn_processor.pvthreshd = torch.tensor(kwargs.get("pvthreshd", 50))
-            return LongContextAttention(attn_type=AttnType.SPARSE_SAGE, attn_processor=attn_processor)(
+            return LongContextAttention(attn_type=sparse_ty, attn_processor=attn_processor)(
                 q, k, v, softmax_scale=scale
             )
         if attn_impl == "vsa":

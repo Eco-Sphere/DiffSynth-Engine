@@ -19,29 +19,21 @@ from typing import Dict, List, Set, Type, Union, Optional
 from queue import Empty
 
 import diffsynth_engine.models.basic.attention as attention_ops
-from diffsynth_engine.utils.platform import empty_cache
+from diffsynth_engine.utils.platform import (
+    empty_cache,
+    get_distributed_backend,
+    set_current_device,
+    synchronize_device,
+)
 from diffsynth_engine.utils import logging
 from diffsynth_engine.utils.process_group import (
     PROCESS_GROUP,
     get_cfg_group,
     get_cfg_world_size,
     get_cfg_rank,
-    get_cfg_ranks,
-    get_sp_group,
+    resolve_sp_group_for_sequence_parallel_collective,
     get_sp_world_size,
     get_sp_rank,
-    get_sp_ranks,
-    get_sp_ulysses_group,
-    get_sp_ulysses_world_size,
-    get_sp_ulysses_rank,
-    get_sp_ulysses_ranks,
-    get_sp_ring_group,
-    get_sp_ring_world_size,
-    get_sp_ring_rank,
-    get_sp_ring_ranks,
-    get_tp_group,
-    get_tp_world_size,
-    get_tp_rank,
     get_tp_ranks,
 )
 
@@ -77,8 +69,9 @@ def init_parallel_pgs(
     blocks = [list(range(world_size))]
     cfg_groups, cfg_blocks = make_parallel_groups(blocks, cfg_degree)
     for cfg_ranks in cfg_groups:
+        cfg_pg = dist.new_group(cfg_ranks)
         if rank in cfg_ranks:
-            PROCESS_GROUP.CFG_GROUP = dist.new_group(cfg_ranks)
+            PROCESS_GROUP.CFG_GROUP = cfg_pg
             PROCESS_GROUP.CFG_RANKS = cfg_ranks
 
     sp_groups, sp_blocks = make_parallel_groups(cfg_blocks, sp_degree)
@@ -106,6 +99,101 @@ def init_parallel_pgs(
             PROCESS_GROUP.TP_RANKS = tp_ranks
 
     set_seq_parallel_pg(sp_ulysses_degree, sp_ring_degree, rank, world_size)
+
+
+def is_torchrun_or_elastic_launched() -> bool:
+    """True when using ``torchrun`` / ``torch.distributed.run`` (sets ``LOCAL_RANK``)."""
+    return "LOCAL_RANK" in os.environ
+
+
+def init_distributed_process_from_env(
+    device_type: str,
+    cfg_degree: int,
+    sp_ulysses_degree: int,
+    sp_ring_degree: int,
+    tp_degree: int,
+) -> torch.device:
+    """
+    ``init_process_group`` + ``init_parallel_pgs`` in the current OS process.
+
+    Expects ``torchrun`` to set ``MASTER_ADDR``, ``MASTER_PORT``, ``RANK``, ``WORLD_SIZE``,
+    and ``LOCAL_RANK``. Use this instead of :class:`ParallelWrapper` when each replica is
+    already a top-level process (avoids nested multiprocessing + HCCL issues on some stacks).
+    """
+    if "RANK" not in os.environ or "WORLD_SIZE" not in os.environ:
+        raise RuntimeError("RANK and WORLD_SIZE must be set (launch with torchrun --nproc_per_node=K)")
+    if device_type not in ("cuda", "npu"):
+        raise RuntimeError("init_distributed_process_from_env supports cuda and npu only")
+    if device_type == "npu":
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError as e:
+            raise RuntimeError("NPU requires torch_npu") from e
+        if not (hasattr(torch, "npu") and torch.npu.is_available()):
+            raise RuntimeError("NPU is not available")
+    if device_type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available")
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device(type=device_type, index=local_rank)
+    set_current_device(device_type, local_rank)
+
+    timeout = timedelta(seconds=NCCL_TIMEOUT_SEC)
+    pg_kwargs: Dict = dict(
+        backend=get_distributed_backend(device_type),
+        init_method="env://",
+        timeout=timeout,
+    )
+    # Omit device_id on NPU: torch_npu + HCCL with device-bound default PG can break
+    # dist.new_group / subgroup collectives on some stacks; set_current_device is still applied.
+    if device_type == "cuda":
+        pg_kwargs["device_id"] = device
+    dist.init_process_group(**pg_kwargs)
+
+    rank = int(os.environ["RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    init_parallel_pgs(
+        cfg_degree=cfg_degree,
+        sp_ulysses_degree=sp_ulysses_degree,
+        sp_ring_degree=sp_ring_degree,
+        tp_degree=tp_degree,
+        rank=rank,
+        world_size=world_size,
+    )
+    return device
+
+
+def apply_parallel_inference_wrap(
+    module: nn.Module,
+    device_type: str,
+    device: torch.device,
+    tp_degree: int,
+    use_fsdp: bool,
+) -> nn.Module:
+    """Apply TP/FSDP to submodules marked ``_supports_parallelization`` (same as worker ``wrap_for_parallel``)."""
+    if hasattr(module, "model_names"):
+        for model_name in getattr(module, "model_names"):
+            submodule = getattr(module, model_name, None)
+            if submodule is None:
+                continue
+            if getattr(submodule, "_supports_parallelization", False):
+                setattr(
+                    module,
+                    model_name,
+                    apply_parallel_inference_wrap(submodule, device_type, device, tp_degree, use_fsdp),
+                )
+        return module
+    if not getattr(module, "_supports_parallelization", False):
+        return module
+    if tp_degree > 1:
+        module = parallelize_module(
+            module=module,
+            device_mesh=DeviceMesh(device_type, torch.tensor(get_tp_ranks())),
+            parallelize_plan=module.get_tp_plan(),
+        )
+    elif use_fsdp:
+        module = shard_model(module, device_id=device, wrap_module_cls=module.get_fsdp_module_cls())
+    return module
 
 
 def clone(data):
@@ -185,8 +273,17 @@ def _worker_loop(
     """
     https://pytorch.org/docs/stable/multiprocessing.html#sharing-cuda-tensors
     """
-    if device_type != "cuda" or not torch.cuda.is_available():
-        raise RuntimeError("parallelism is only supported on CUDA devices")
+    if device_type not in ("cuda", "npu"):
+        raise RuntimeError("parallelism is only supported on CUDA and NPU devices")
+    if device_type == "npu":
+        try:
+            import torch_npu  # noqa: F401 — spawn workers do not inherit main-process imports
+        except ImportError as e:
+            raise RuntimeError("NPU parallelism requires torch_npu") from e
+    if device_type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available")
+    if device_type == "npu" and not (hasattr(torch, "npu") and torch.npu.is_available()):
+        raise RuntimeError("NPU is not available")
 
     try:
         os.environ["RANK"] = str(rank)
@@ -194,17 +291,19 @@ def _worker_loop(
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = str(master_port)
         device = torch.device(type=device_type, index=rank)
-        torch.cuda.set_device(rank)
+        set_current_device(device_type, rank)
 
         timeout = timedelta(seconds=NCCL_TIMEOUT_SEC)
-        dist.init_process_group(
-            backend="nccl",
+        pg_kwargs = dict(
+            backend=get_distributed_backend(device_type),
             init_method="env://",
             timeout=timeout,
             world_size=world_size,
             rank=rank,
-            device_id=device,
         )
+        if device_type == "cuda":
+            pg_kwargs["device_id"] = device
+        dist.init_process_group(**pg_kwargs)
         init_parallel_pgs(
             cfg_degree=cfg_degree,
             sp_ulysses_degree=sp_ulysses_degree,
@@ -271,7 +370,7 @@ def _worker_loop(
             queue_out.put(err)  # any exception caught in the worker will be raised to the main process
     finally:
         del module, data, args, kwargs
-        torch.cuda.synchronize()
+        synchronize_device(device_type)
         empty_cache()
         dist.destroy_process_group()
 
@@ -483,7 +582,7 @@ def sequence_parallel_unshard(
     unshard_tensors = []
     for tensor, seq_dim, seq_len in zip(tensors, seq_dims, seq_lens):
         unshard = [torch.zeros_like(tensor) for _ in range(get_sp_world_size())]
-        dist.all_gather(unshard, tensor, group=get_sp_group())
+        dist.all_gather(unshard, tensor, group=resolve_sp_group_for_sequence_parallel_collective(tensor))
         unshard = torch.cat(unshard, dim=seq_dim).narrow(dim=seq_dim, start=0, length=seq_len)
         unshard_tensors.append(unshard)
     return unshard_tensors
@@ -491,8 +590,11 @@ def sequence_parallel_unshard(
 
 __all__ = [
     "ParallelWrapper",
+    "apply_parallel_inference_wrap",
     "cfg_parallel",
     "cfg_parallel_unshard",
+    "init_distributed_process_from_env",
+    "is_torchrun_or_elastic_launched",
     "sequence_parallel",
     "sequence_parallel_unshard",
 ]

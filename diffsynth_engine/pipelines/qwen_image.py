@@ -35,6 +35,7 @@ from diffsynth_engine.utils.constants import (
     QWEN_IMAGE_VAE_CONFIG_FILE,
 )
 from diffsynth_engine.utils.parallel import ParallelWrapper
+from diffsynth_engine.utils.platform import get_device_type
 from diffsynth_engine.utils import logging
 from diffsynth_engine.utils.fp8_linear import enable_fp8_linear
 from diffsynth_engine.utils.download import fetch_model
@@ -271,6 +272,7 @@ class QwenImagePipeline(BasePipeline):
                 sp_ring_degree=config.sp_ring_degree,
                 tp_degree=config.tp_degree,
                 use_fsdp=config.use_fsdp,
+                device_type=get_device_type(config.device),
             )
             pipe.load_module(cls._from_state_dict, state_dicts=state_dicts, config=config)
         else:

@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.distributed as dist
 from typing import Callable, List, Dict, Tuple, Optional
@@ -17,7 +19,13 @@ from diffsynth_engine.pipelines import BasePipeline, LoRAStateDictConverter
 from diffsynth_engine.utils.constants import WAN_TOKENIZER_CONF_PATH
 from diffsynth_engine.utils.download import fetch_model
 from diffsynth_engine.utils.fp8_linear import enable_fp8_linear
-from diffsynth_engine.utils.parallel import ParallelWrapper
+from diffsynth_engine.utils.parallel import (
+    ParallelWrapper,
+    apply_parallel_inference_wrap,
+    init_distributed_process_from_env,
+    is_torchrun_or_elastic_launched,
+)
+from diffsynth_engine.utils.platform import get_device_type
 from diffsynth_engine.utils import logging
 
 
@@ -557,14 +565,40 @@ class WanVideoPipeline(BasePipeline):
     @classmethod
     def from_state_dict(cls, state_dicts: WanStateDicts, config: WanPipelineConfig) -> "WanVideoPipeline":
         if config.parallelism > 1:
-            pipe = ParallelWrapper(
-                cfg_degree=config.cfg_degree,
-                sp_ulysses_degree=config.sp_ulysses_degree,
-                sp_ring_degree=config.sp_ring_degree,
-                tp_degree=config.tp_degree,
-                use_fsdp=config.use_fsdp,
-            )
-            pipe.load_module(cls._from_state_dict, state_dicts=state_dicts, config=config)
+            # torchrun: one OS process per rank, env:// init (no nested mp.spawn in ParallelWrapper).
+            if is_torchrun_or_elastic_launched():
+                device_type = get_device_type(config.device)
+                ws = int(os.environ["WORLD_SIZE"])
+                if ws != config.parallelism:
+                    raise ValueError(
+                        f"WORLD_SIZE ({ws}) must equal config.parallelism ({config.parallelism}); "
+                        f"use e.g. torchrun --standalone --nproc_per_node={config.parallelism}"
+                    )
+                device = init_distributed_process_from_env(
+                    device_type,
+                    config.cfg_degree,
+                    config.sp_ulysses_degree,
+                    config.sp_ring_degree,
+                    config.tp_degree,
+                )
+                pipe = cls._from_state_dict(state_dicts, config)
+                pipe = apply_parallel_inference_wrap(
+                    pipe,
+                    device_type,
+                    device,
+                    config.tp_degree,
+                    config.use_fsdp,
+                )
+            else:
+                pipe = ParallelWrapper(
+                    cfg_degree=config.cfg_degree,
+                    sp_ulysses_degree=config.sp_ulysses_degree,
+                    sp_ring_degree=config.sp_ring_degree,
+                    tp_degree=config.tp_degree,
+                    use_fsdp=config.use_fsdp,
+                    device_type=get_device_type(config.device),
+                )
+                pipe.load_module(cls._from_state_dict, state_dicts=state_dicts, config=config)
         else:
             pipe = cls._from_state_dict(state_dicts, config)
         return pipe
