@@ -5,6 +5,7 @@ This module provides singleton-based process group management for distributed tr
 including support for CFG parallelism, sequence parallelism (Ulysses + Ring), and tensor parallelism.
 """
 
+import torch
 import torch.distributed as dist
 from typing import Optional, List
 
@@ -58,6 +59,28 @@ def get_cfg_ranks():
 
 # Sequence parallel group functions
 def get_sp_group():
+    return PROCESS_GROUP.SP_GROUP
+
+
+def resolve_sp_group_for_sequence_parallel_collective(tensor: torch.Tensor):
+    """
+    Process group for sequence-parallel collectives (e.g. all_gather in sequence_parallel_unshard).
+
+    Default (CUDA / CPU / MPS): identical to get_sp_group() — unchanged from original behavior.
+
+    Ascend NPU (HCCL): init_parallel_pgs() and yunchang.set_seq_parallel_pg() each call
+    dist.new_group on the same ranks; using both handles for collectives often breaks HCCL.
+    When the tensor lives on NPU, prefer yunchang's ULYSSES_PG so SP collectives share one comm.
+    """
+    if tensor.device.type != "npu":
+        return PROCESS_GROUP.SP_GROUP
+    try:
+        from yunchang.globals import PROCESS_GROUP as _yc_pg
+
+        if getattr(_yc_pg, "ULYSSES_PG", None) is not None:
+            return _yc_pg.ULYSSES_PG
+    except ImportError:
+        pass
     return PROCESS_GROUP.SP_GROUP
 
 
@@ -131,6 +154,7 @@ __all__ = [
     "get_cfg_rank",
     "get_cfg_ranks",
     "get_sp_group",
+    "resolve_sp_group_for_sequence_parallel_collective",
     "get_sp_world_size",
     "get_sp_rank",
     "get_sp_ranks",

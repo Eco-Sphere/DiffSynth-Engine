@@ -11,3 +11,8 @@ dist/
 .ruff_cache/
 CLAUDE.md
 .claude/
+
+# Local Wan/NPU inference outputs (not for version control)
+/wan_*.mp4
+examples/wan_ti2v_npu*.mp4
+fusion_result.json
